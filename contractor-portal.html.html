@@ -1,0 +1,1052 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Contractor Task Portal</title>
+  <!-- Load Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    /* Simple smooth transition for modal fade-in */
+    .modal {
+      transition: opacity 0.3s ease;
+    }
+    .modal-content {
+      transition: all 0.3s ease;
+    }
+    
+    /* Custom scrollbar */
+    ::-webkit-scrollbar {
+      width: 10px;
+      height: 10px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #f1f1f1;
+      border-radius: 10px;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #c4c4c4;
+      border-radius: 10px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #a8a8a8;
+    }
+    
+    /* Ensure body doesn't scroll when modal is open */
+    body.modal-open {
+      overflow: hidden;
+    }
+  </style>
+</head>
+<body class="bg-gray-50">
+
+  <!-- Main container for the app -->
+  <div id="app-root"></div>
+
+  <!-- 
+  ==========================================
+  JavaScript Application
+  ==========================================
+  -->
+  <script type="module">
+    // --- Firebase Imports ---
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { 
+      getAuth, 
+      signInAnonymously, 
+      signInWithCustomToken, 
+      onAuthStateChanged 
+    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { 
+      getFirestore, 
+      doc, 
+      updateDoc, 
+      onSnapshot, 
+      collection, 
+      query,
+      setLogLevel
+    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    // --- Polyfill for crypto.randomUUID() ---
+    if (typeof crypto === 'undefined' || typeof crypto.randomUUID === 'undefined') {
+      window.crypto = typeof crypto !== 'undefined' ? crypto : {};
+      window.crypto.randomUUID = () => {
+        return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
+          var r = Math.random() * 16 | 0, v = c == 'x' ? r : (r & 0x3 | 0x8);
+          return v.toString(16);
+        });
+      }
+    }
+
+    // --- Global App State ---
+    let projects = [];
+    let tasks = [];
+    let error = null;
+    let collapsedGroups = new Set();
+    let projectMetricsCache = new Map();
+    
+    // --- Auth State ---
+    let appView = 'login'; // 'login' or 'dashboard'
+    let loginError = null;
+    let unlockedProjectIds = new Set();
+    
+    // --- Firebase State ---
+    let app, db, auth;
+    let userId;
+    let appId;
+    let projectsCollection, tasksCollection; // Will be set after auth
+    let projectsUnsubscribe = () => {};
+    let tasksUnsubscribe = () => {};
+    
+    // --- DOM Root ---
+    let appRoot; 
+    
+    // --- Constants ---
+    const PROGRESS_TYPES = [
+      { value: 'percentage', label: 'Percentage' },
+      { value: 'quantity', label: 'Quantity' },
+      { value: 'time', label: 'Time-based' },
+    ];
+    
+    // ==========================================
+    // LOCAL STORAGE FUNCTIONS (REMOVED)
+    // ==========================================
+    // loadDataFromLocalStorage and saveDataToLocalStorage have been removed.
+
+    
+    // ==========================================
+    // HELPER FUNCTIONS
+    // ==========================================
+    
+    const getProjectMetrics = (project, tasksForProject) => {
+      // 1. Get weighted progress
+      const totalCost = tasksForProject.reduce((sum, task) => sum + (task.cost || 1), 0);
+      const weightedProgressSum = tasksForProject.reduce((sum, task) => {
+        const taskProgress = task.progress || 0;
+        const taskCost = task.cost || 1;
+        return sum + (taskProgress / 100) * taskCost;
+      }, 0);
+
+      const progress = totalCost > 0
+        ? (weightedProgressSum / totalCost) * 100
+        : (tasksForProject.length > 0 && tasksForProject.every(t => (t.progress || 0) === 100) ? 100 : 0);
+
+      // 2. Get status
+      if (progress >= 100) {
+        return { progress, status: 'Completed' };
+      }
+
+      const { startDate, targetEndDate } = project;
+      if (!startDate || !targetEndDate) {
+        return { progress, status: 'On Track' };
+      }
+
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+
+      const startParts = startDate.split('-').map(Number);
+      const endParts = targetEndDate.split('-').map(Number);
+      const start = new Date(startParts[0], startParts[1] - 1, startParts[2]);
+      const end = new Date(endParts[0], endParts[1] - 1, endParts[2]);
+      end.setHours(23, 59, 59, 999);
+
+      if (today < start) {
+        return { progress, status: 'Not Started' };
+      }
+
+      if (today > end && progress < 100) {
+        return { progress, status: 'Off Track' };
+      }
+
+      const totalDuration = end.getTime() - start.getTime();
+      const elapsedDuration = today.getTime() - start.getTime();
+
+      if (totalDuration <= 0) {
+        return { progress, status: progress < 100 ? 'At Risk' : 'Completed' };
+      }
+
+      const expectedProgress = (elapsedDuration / totalDuration) * 100;
+
+      if (progress < (expectedProgress * 0.8)) {
+        return { progress, status: 'Off Track' };
+      } else if (progress < (expectedProgress * 0.9)) {
+        return { progress, status: 'At Risk' };
+      } else {
+        return { progress, status: 'On Track' };
+      }
+    };
+    
+    const formatDate = (dateString) => {
+      if (!dateString) return 'N/A';
+      try {
+        const parts = dateString.split('-').map(Number);
+        const date = new Date(parts[0], parts[1] - 1, parts[2]);
+        return date.toLocaleString('en-US', {
+          month: 'short',
+          day: 'numeric',
+          year: 'numeric',
+        });
+      } catch (e) {
+        return dateString;
+      }
+    };
+    
+    const getDaysRemaining = (targetEndDate) => {
+        if (!targetEndDate) return { text: 'N/A', class: 'text-gray-800' };
+
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+        
+        const endParts = targetEndDate.split('-').map(Number);
+        const end = new Date(endParts[0], endParts[1] - 1, endParts[2]);
+        end.setHours(23, 59, 59, 999);
+
+        const diffTime = end.getTime() - today.getTime();
+        const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+
+        if (diffTime < -1 * (1000 * 60 * 60 * 24)) {
+            return { text: `${Math.abs(diffDays)} days overdue`, class: 'text-red-600 font-bold' };
+        } else if (diffDays < 0) {
+            return { text: `Due today`, class: 'text-red-600 font-bold' };
+        } else if (diffDays === 0) {
+            return { text: `Due today`, class: 'text-yellow-600 font-bold' };
+        } else if (diffDays === 1) {
+            return { text: `1 day remaining`, class: 'text-gray-800' };
+        } else {
+            return { text: `${diffDays} days remaining`, class: 'text-gray-800' };
+        }
+    };
+    
+    const sanitize = (str) => {
+      if (!str) return '';
+      return String(str).replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    };
+    
+    // --- NEW: Loading Spinner ---
+    const LoadingSpinner = () => `
+      <div class="flex items-center justify-center min-h-screen">
+        <div class="w-16 h-16 border-4 border-blue-500 border-t-transparent border-solid rounded-full animate-spin"></div>
+      </div>
+    `;
+    
+    const ErrorDisplay = (message) => `
+      <div class="flex items-center justify-center min-h-screen bg-red-50">
+        <div class="p-6 bg-white rounded-lg shadow-xl text-center">
+          <h2 class="text-2xl font-bold text-red-700 mb-4">An Error Occurred</h2>
+          <p class="text-red-600">${sanitize(message)}</p>
+        </div>
+      </div>
+    `;
+
+    const ProgressBar = (progress, isMini = false) => {
+      const safeProgress = Math.max(0, Math.min(100, progress || 0));
+      const barColor = safeProgress >= 100 ? 'bg-blue-600' : 'bg-green-600';
+      const barHeight = isMini ? 'h-2' : 'h-4';
+      const showPercentText = !isMini;
+
+      return `
+        <div>
+          ${showPercentText ? `
+            <div class="flex justify-between items-center mb-1">
+              <span class="text-sm font-medium text-gray-700">Progress</span>
+              <span class="text-sm font-bold text-gray-900">${Math.round(safeProgress)}%</span>
+            </div>
+          ` : ''}
+          <div class="w-full bg-gray-200 rounded-full ${barHeight}">
+            <div
+              class="${barColor} ${barHeight} rounded-full transition-all duration-500"
+              style="width: ${safeProgress}%;"
+            ></div>
+          </div>
+        </div>
+      `;
+    };
+    
+    const CalculatedStatusBadge = (status) => {
+      const colors = {
+        'On Track': 'bg-green-100 text-green-800',
+        'At Risk': 'bg-yellow-100 text-yellow-800',
+        'Off Track': 'bg-red-100 text-red-800',
+        'Completed': 'bg-blue-100 text-blue-800',
+        'Not Started': 'bg-gray-100 text-gray-800',
+      };
+      const colorClass = colors[status] || 'bg-gray-100 text-gray-800';
+      return `
+        <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold ${colorClass}">
+          ${sanitize(status)}
+        </span>
+      `;
+    };
+
+    const toggleModal = (modalId, show = true) => {
+      const modal = document.getElementById(modalId);
+      if (!modal) {
+        console.warn(`Modal with ID "${modalId}" not found.`);
+        return;
+      }
+      
+      const modalContent = modal.querySelector('.modal-content');
+      
+      if (show) {
+        document.body.classList.add('modal-open');
+        modal.classList.remove('opacity-0', 'pointer-events-none');
+        if (modalContent) {
+          modalContent.classList.remove('-translate-y-10', 'scale-95');
+        }
+      } else {
+        document.body.classList.remove('modal-open');
+        modal.classList.add('opacity-0');
+        if (modalContent) {
+          modalContent.classList.add('-translate-y-10', 'scale-95');
+        }
+        setTimeout(() => {
+          modal.classList.add('pointer-events-none');
+          // --- NEW: Clean up modal from DOM after closing ---
+          const modalContainer = document.getElementById('modal-container');
+          if (modalContainer && modalContainer.contains(modal)) {
+              modalContainer.innerHTML = '';
+          }
+        }, 300);
+      }
+    };
+
+
+    // ==========================================
+    // HTML GENERATOR FUNCTIONS (COMPONENTS)
+    // ==========================================
+    
+    const Header = () => `
+      <header class="bg-white shadow-sm sticky top-0 z-30">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 flex justify-between items-center">
+          <h1 class="text-2xl font-bold text-gray-900">
+            Contractor Portal
+          </h1>
+          <div class="flex items-center gap-4">
+            ${appView === 'dashboard' ? `
+              <button id="unlock-new-project-btn" class="text-sm font-medium text-blue-600 hover:text-blue-800 transition-colors flex items-center gap-1">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" viewBox="0 0 20 20" fill="currentColor">
+                  <path fill-rule="evenodd" d="M10 3a1 1 0 011 1v5h5a1 1 0 110 2h-5v5a1 1 0 11-2 0v-5H4a1 1 0 110-2h5V4a1 1 0 011-1z" clip-rule="evenodd" />
+                </svg>
+                Unlock New Project
+              </button>
+            ` : ''}
+            ${appView === 'login' && unlockedProjectIds.size > 0 ? `
+              <button id="back-to-dashboard-btn" class="text-sm font-medium text-blue-600 hover:text-blue-800 transition-colors flex items-center gap-1">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" viewBox="0 0 20 20" fill="currentColor">
+                  <path fill-rule="evenodd" d="M9.707 16.707a1 1 0 01-1.414 0l-6-6a1 1 0 010-1.414l6-6a1 1 0 011.414 1.414L5.414 9H17a1 1 0 110 2H5.414l4.293 4.293a1 1 0 010 1.414z" clip-rule="evenodd" />
+                </svg>
+                Back to Dashboard
+              </button>
+            ` : ''}
+            <div class="text-xs text-gray-500">Powered by Project Monitor</div>
+          </div>
+        </div>
+      </header>
+    `;
+
+    const renderContractorProgressFields = (task) => {
+      const type = task.progressType || 'percentage';
+      const taskId = task.id;
+      const labelClasses = 'block text-xs font-medium text-gray-700';
+      const inputClasses = 'w-full px-3 py-1.5 text-sm border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500';
+      const readOnlyClasses = 'px-3 py-1.5 text-sm bg-gray-50 rounded-lg border border-gray-200 text-gray-600';
+
+      switch(type) {
+        case 'percentage':
+          return `
+            <div class="md:col-span-2">
+              <label for="taskProgress-${taskId}" class="${labelClasses} mb-0.5">Progress (%)</label>
+              <input 
+                id="taskProgress-${taskId}" 
+                name="progress" 
+                type="number" 
+                min="0" 
+                max="100" 
+                step="1" 
+                class="${inputClasses}" 
+                value="${task.progress || 0}" 
+              />
+            </div>
+          `;
+        case 'quantity':
+          return `
+            <div>
+              <label for="taskCompletedUnit-${taskId}" class="${labelClasses} mb-0.5">Completed (${sanitize(task.unitOfMeasurement) || 'units'})</label>
+              <input 
+                id="taskCompletedUnit-${taskId}" 
+                name="completedUnit" 
+                type="number" 
+                min="0" 
+                max="${task.totalUnit || 1}"
+                class="${inputClasses}" 
+                value="${task.completedUnit || 0}" 
+              />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-gray-500 mb-0.5">Total</label>
+              <div class="${readOnlyClasses}">
+                ${task.totalUnit || 1} ${sanitize(task.unitOfMeasurement) || 'units'}
+              </div>
+            </div>
+          `;
+        case 'time':
+          return `
+            <div>
+              <label for="taskCompletedUnit-${taskId}" class="${labelClasses} mb-0.5">Completed (Hours)</label>
+              <input 
+                id="taskCompletedUnit-${taskId}" 
+                name="completedUnit" 
+                type="number" 
+                min="0" 
+                step="0.1" 
+                max="${task.totalUnit || 1}"
+                class="${inputClasses}" 
+                value="${task.completedUnit || 0}" 
+              />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-gray-500 mb-0.5">Total</label>
+              <div class="${readOnlyClasses}">
+                ${task.totalUnit || 1} hrs
+              </div>
+            </div>
+          `;
+        default: 
+          return '';
+      }
+    };
+
+    const renderContractorTaskForm = (task) => {
+      return `
+        <div class="task-form-container bg-white p-4 rounded-lg shadow-sm border border-gray-200" data-task-id="${task.id}">
+          <!-- Read-only info -->
+          <h3 class="text-lg font-semibold text-gray-800">${sanitize(task.name)}</h3>
+      <div class="flex flex-wrap gap-x-4 gap-y-1 text-sm text-gray-500 my-2">
+            ${task.groupName ? `<span>Group: <strong class="text-gray-700">${sanitize(task.groupName)}</strong></span>` : ''}
+            <span>Cost/Weight: <strong class="text-gray-700">₱${(task.cost || 1).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}</strong></span>
+          </div>
+          
+          <!-- Editable fields -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">
+            ${renderContractorProgressFields(task)}
+            <div class="md:col-span-2">
+              <label for="taskNote-${task.id}" class="block text-xs font-medium text-gray-700 mb-0.5">Your Notes</label>
+              <textarea 
+                id="taskNote-${task.id}" 
+                name="note" 
+                class="w-full px-3 py-1.5 text-sm border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500" 
+                placeholder="Add an optional note about your progress..." 
+                rows="2"
+              >${sanitize(task.note || '')}</textarea>
+            </div>
+          </div>
+
+          <!-- Progress Bar -->
+          <div class="mt-4 progress-bar-wrapper">
+            ${ProgressBar(task.progress || 0, true)}
+          </div>
+        </div>
+      `;
+    };
+
+    const LoginView = () => {
+      let unlockedProjectsList = '';
+      if (unlockedProjectIds.size > 0) {
+        const unlockedNames = projects
+          .filter(p => unlockedProjectIds.has(p.id))
+          .map(p => `<li class="text-gray-700">${sanitize(p.name)}</li>`)
+          .join('');
+          
+        unlockedProjectsList = `
+          <div class="mt-6">
+            <h3 class="text-sm font-medium text-gray-800 mb-2">Unlocked Projects:</h3>
+            <ul class="list-disc list-inside bg-gray-50 p-3 rounded-lg border border-gray-200">
+              ${unlockedNames}
+            </ul>
+          </div>
+        `;
+      }
+
+      return `
+        ${Header()}
+        <main class="max-w-md mx-auto p-4 sm:p-6 lg:p-8 mt-10">
+          <div class="bg-white p-6 sm:p-8 rounded-xl shadow-lg">
+            <h2 class="text-2xl font-semibold text-gray-800 mb-4 text-center">Project Access</h2>
+            <p class="text-gray-600 mb-6 text-center">
+              Please enter the Project PIN provided by your manager.
+            </p>
+            
+            <form id="login-form" class="space-y-4">
+              <div>
+                <label for="project-pin" class="block text-sm font-medium text-gray-700 mb-1">Project PIN</label>
+                <input 
+                  id="project-pin" 
+                  name="pin" 
+                  type="password" 
+                  class="w-full px-4 py-2 border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500" 
+                  required 
+                />
+              </div>
+              
+              ${loginError ? `<p class="text-sm text-red-600">${sanitize(loginError)}</p>` : ''}
+              
+              <button 
+                type="submit" 
+                class="w-full px-6 py-3 bg-blue-600 text-white font-semibold rounded-lg shadow-md hover:bg-blue-700 transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2"
+              >
+                ${unlockedProjectIds.size > 0 ? 'Unlock Another Project' : 'Unlock Project'}
+              </button>
+            </form>
+
+            ${unlockedProjectsList}
+          </div>
+        </main>
+      `;
+    };
+
+    const TaskEditorModal = (project) => {
+      const tasksForProject = tasks.filter(t => t.projectId === project.id);
+      
+      let tasksHtml = '';
+      const allGroups = [...new Set(tasksForProject.map(t => t.groupName).filter(Boolean))].sort();
+      const ungroupedTasks = tasksForProject.filter(t => !t.groupName);
+
+      allGroups.forEach(group => {
+          const tasksInGroup = tasksForProject.filter(t => t.groupName === group);
+          const groupKey = `${project.id}_${group}_modal`;
+          const isCollapsed = collapsedGroups.has(groupKey);
+
+          tasksHtml += `
+              <div class="mt-2">
+                  <button 
+                    class="toggle-group-btn w-full flex justify-between items-center text-base font-semibold text-gray-700 bg-gray-50 p-2 rounded-t-lg border-b focus:outline-none"
+                    data-group-key="${groupKey}"
+                  >
+                    <span>${sanitize(group)} <span class="text-sm font-normal text-gray-500">(${tasksInGroup.length} tasks)</span></span>
+                    <svg 
+                      class="w-5 h-5 transition-transform duration-200 ${isCollapsed ? '-rotate-90' : ''}" 
+                      xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor"
+                    >
+                      <path fill-rule="evenodd" d="M5.293 7.293a1 1 0 011.414 0L10 10.586l3.293-3.293a1 1 0 111.414 1.414l-4 4a1 1 0 01-1.414 0l-4-4a1 1 0 010-1.414z" clip-rule="evenodd" />
+                    </svg>
+                  </button>
+                  <div class="space-y-3 pt-3 ${isCollapsed ? 'hidden' : ''}">
+                      ${tasksInGroup.map(renderContractorTaskForm).join('')}
+                  </div>
+              </div>
+          `;
+      });
+      
+      if (ungroupedTasks.length > 0) {
+           const groupKey = `${project.id}_ungrouped_modal`;
+           const isCollapsed = collapsedGroups.has(groupKey);
+           
+           tasksHtml += `
+              <div class="mt-2">
+                  <button 
+                    class="toggle-group-btn w-full flex justify-between items-center text-base font-semibold text-gray-700 bg-gray-50 p-2 rounded-t-lg border-b focus:outline-none"
+                    data-group-key="${groupKey}"
+                  >
+                    <span>Ungrouped <span class="text-sm font-normal text-gray-500">(${ungroupedTasks.length} tasks)</span></span>
+                    <svg 
+                      class="w-5 h-5 transition-transform duration-200 ${isCollapsed ? '-rotate-90' : ''}" 
+                      xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor"
+                    >
+                      <path fill-rule="evenodd" d="M5.293 7.293a1 1 0 011.414 0L10 10.586l3.293-3.293a1 1 0 111.414 1.414l-4 4a1 1 0 01-1.414 0l-4-4a1 1 0 010-1.414z" clip-rule="evenodd" />
+                    </svg>
+                  </button>
+                  <div class="space-y-3 pt-3 ${isCollapsed ? 'hidden' : ''}">
+                      ${ungroupedTasks.map(renderContractorTaskForm).join('')}
+                  </div>
+              </div>
+          `;
+      }
+      
+      if (tasksForProject.length === 0) {
+          tasksHtml = `<p class="text-gray-500 text-center py-8 bg-gray-50 rounded-lg shadow-inner border border-gray-200">This project has no tasks assigned.</p>`;
+      }
+
+      return `
+        <div id="task-editor-modal" class="modal fixed inset-0 bg-black bg-opacity-50 z-40 flex items-center justify-center p-4 opacity-0 pointer-events-none">
+          <div class="modal-content bg-white p-6 rounded-xl shadow-lg w-full max-w-3xl transform -translate-y-10 scale-95 flex flex-col">
+            <div class="flex justify-between items-center mb-4 pb-4 border-b border-gray-200">
+              <div>
+                <h2 class="text-2xl font-semibold text-gray-800">${sanitize(project.name)}</h2>
+                <p class="text-sm text-gray-500">${sanitize(project.description) || 'Update tasks below.'}</p>
+              </div>
+            </div>
+            
+            <div class="max-h-[70vh] overflow-y-auto pr-2 space-y-4">
+              ${tasksHtml}
+            </div>
+
+            <div class="flex justify-end pt-6 mt-4 border-t border-gray-200">
+              <button id="task-editor-modal-close" type="button" class="w-auto px-6 py-2.5 bg-blue-600 text-white font-semibold rounded-lg shadow-md hover:bg-blue-700 transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2">
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+    };
+
+    const renderContractorProjectCard = (project) => {
+      const metrics = projectMetricsCache.get(project.id);
+      if (!metrics) return ''; // Should be pre-populated
+      
+      const { progress, status } = metrics;
+      const totalTasks = tasks.filter(t => t.projectId === project.id).length;
+      const totalCost = tasks.filter(t => t.projectId === project.id).reduce((sum, t) => sum + (t.cost || 1), 0);
+
+      return `
+        <div class="open-task-editor-btn bg-white rounded-xl shadow-lg transition-all hover:shadow-xl flex flex-col cursor-pointer" data-project-id="${project.id}">
+          <!-- Card Details -->
+          <div class="p-5 flex-grow">
+            <div class="flex justify-between items-start mb-3">
+              <h3 class="text-xl font-bold text-gray-900 truncate" title="${sanitize(project.name)}">
+                ${sanitize(project.name)}
+              </h3>
+              <div class="status-badge-container flex-shrink-0 ml-2">
+                ${CalculatedStatusBadge(status)}
+              </div>
+            </div>
+            <p class="text-sm text-gray-600 mb-4 h-10 overflow-hidden">
+              ${sanitize(project.description) || 'No description provided.'}
+            </p>
+            <div class="text-sm text-gray-700 space-y-1">
+              <div>
+                <span class="font-medium">${totalTasks}</span> ${totalTasks === 1 ? 'task' : 'tasks'}
+              </div>
+              <div>
+                Total Cost: <span class="font-medium">₱${totalCost.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}</span>
+              </div>
+            </div>
+          </div>
+          
+          <!-- Progress Bar -->
+          <div class="px-5 py-4 bg-gray-50 rounded-b-xl progress-bar-container">
+            ${ProgressBar(progress, false)}
+          </div>
+        </div>
+      `;
+    };
+
+    const AllProjectsTaskEditorView = () => {
+      const activeProjects = projects.filter(p => !p.isArchived && unlockedProjectIds.has(p.id));
+      
+      projectMetricsCache.clear();
+      activeProjects.forEach(project => {
+        const tasksForProject = tasks.filter(t => t.projectId === project.id);
+        const metrics = getProjectMetrics(project, tasksForProject);
+        projectMetricsCache.set(project.id, metrics);
+      });
+
+      if (activeProjects.length === 0) {
+        return `
+          ${Header()}
+          <main class="max-w-3xl mx-auto p-4 sm:p-6 lg:p-8">
+            <div class="bg-white p-6 sm:p-8 rounded-xl shadow-lg text-center">
+              <h2 class="text-2xl font-semibold text-gray-800 mb-4">No Unlocked Projects</h2>
+              <p class="text-gray-600">You have not unlocked any projects. Please enter a PIN to begin.</p>
+              <button id="go-to-login-btn" class="mt-6 w-auto px-6 py-2.5 bg-blue-600 text-white font-semibold rounded-lg shadow-md hover:bg-blue-700 transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2">
+                Enter PIN
+              </button>
+            </div>
+          </main>
+        `;
+      }
+
+      const projectsHtml = activeProjects.map(renderContractorProjectCard).join('');
+
+      return `
+        ${Header()}
+        <main class="max-w-7xl mx-auto p-4 sm:p-6 lg:p-8">
+          <div class="mb-6">
+            <h2 class="text-3xl font-bold text-gray-900">Your Projects</h2>
+            <p class="text-gray-600 mt-1">Select a project to view and update its tasks.</p>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+            ${projectsHtml}
+          </div>
+        </main>
+        <div id="modal-container"></div>
+      `;
+    };
+    
+    // ==========================================
+    // MAIN RENDER FUNCTION
+    // ==========================================
+
+    const render = () => {
+      // --- NEW: Don't render if firebase isn't authed yet ---
+      if (!appRoot || !userId) {
+        appRoot.innerHTML = LoadingSpinner();
+        return;
+      }
+      
+      appRoot.innerHTML = '';
+
+      if (error) {
+        appRoot.innerHTML = ErrorDisplay(error);
+        return;
+      }
+      
+      let viewHtml = '';
+      if (appView === 'login') {
+        viewHtml = LoginView();
+      } else {
+        viewHtml = AllProjectsTaskEditorView();
+      }
+      
+      appRoot.innerHTML = viewHtml;
+    };
+    
+    // ==========================================
+    // EVENT LISTENER HANDLERS
+    // ==========================================
+
+    const getContractorTaskData = (container, task) => {
+      const taskId = task.id;
+      const type = task.progressType || 'percentage';
+      
+      let progress = task.progress || 0;
+      let completedUnit = task.completedUnit || 0;
+      const totalUnit = task.totalUnit || 1;
+      
+      const noteInput = container.querySelector(`[name="note"]`);
+      let note = noteInput ? noteInput.value : task.note; // No trim here, allow spaces
+      
+      if (type === 'percentage') {
+        const progressInput = container.querySelector(`[name="progress"]`);
+        progress = progressInput ? parseFloat(progressInput.value) || 0 : progress;
+      } else {
+        const completedUnitInput = container.querySelector(`[name="completedUnit"]`);
+        completedUnit = completedUnitInput ? parseFloat(completedUnitInput.value) || 0 : completedUnit;
+        
+        // Validation
+        if (completedUnit > totalUnit) completedUnit = totalUnit;
+        if (completedUnit < 0) completedUnit = 0;
+        
+        progress = totalUnit > 0 ? (completedUnit / totalUnit) * 100 : 0;
+      }
+      
+      return {
+        note: note,
+        progress: Math.max(0, Math.min(100, progress)),
+        completedUnit: completedUnit,
+      };
+    };
+
+    const handleAppClick = (e) => {
+      const goToLoginBtn = e.target.closest('#go-to-login-btn');
+      if (goToLoginBtn) {
+        appView = 'login';
+        loginError = null;
+        render();
+        return;
+      }
+
+      const unlockNewBtn = e.target.closest('#unlock-new-project-btn');
+      if (unlockNewBtn) {
+        appView = 'login';
+        loginError = null;
+        render();
+        return;
+      }
+      
+      const backToDashBtn = e.target.closest('#back-to-dashboard-btn');
+      if (backToDashBtn) {
+        appView = 'dashboard';
+        loginError = null;
+        render();
+        return;
+      }
+
+      const openModalBtn = e.target.closest('.open-task-editor-btn');
+      if (openModalBtn) {
+        const projectId = openModalBtn.dataset.projectId;
+        const project = projects.find(p => p.id === projectId);
+        if (project) {
+          const modalContainer = document.getElementById('modal-container');
+          if (modalContainer) {
+            modalContainer.innerHTML = TaskEditorModal(project);
+            toggleModal('task-editor-modal', true);
+          }
+        }
+        return;
+      }
+      
+      if (e.target.closest('#task-editor-modal-close')) {
+        toggleModal('task-editor-modal', false);
+        return;
+      }
+      
+      const toggleBtn = e.target.closest('.toggle-group-btn');
+      if (toggleBtn) {
+        e.preventDefault();
+        const groupKey = toggleBtn.dataset.groupKey;
+        const content = toggleBtn.nextElementSibling;
+        const icon = toggleBtn.querySelector('svg');
+
+        if (collapsedGroups.has(groupKey)) {
+          collapsedGroups.delete(groupKey);
+          if (content) content.classList.remove('hidden');
+          if (icon) icon.classList.remove('-rotate-90');
+        } else {
+          collapsedGroups.add(groupKey);
+          if (content) content.classList.add('hidden');
+          if (icon) icon.classList.add('-rotate-90');
+        }
+        return;
+      }
+    };
+
+    const handleAppChange = async (e) => {
+      // Task Form Auto-save (works inside modal)
+      const taskForm = e.target.closest('.task-form-container');
+      if (taskForm) {
+        const taskId = taskForm.dataset.taskId;
+        const task = tasks.find(t => t.id === taskId);
+        if (!task) return;
+        
+        // Get data from this form
+        const updatedData = getContractorTaskData(taskForm, task);
+        
+        // --- NEW: Update Firestore ---
+        try {
+          const taskRef = doc(db, tasksCollection, taskId);
+          await updateDoc(taskRef, {
+            progress: updatedData.progress,
+            completedUnit: updatedData.completedUnit,
+            note: updatedData.note
+          });
+          console.log('Task updated by contractor', taskId);
+          
+          // --- UI Live-update (still useful for responsiveness) ---
+          
+          // Apply changes to local state immediately
+          Object.assign(task, updatedData); 
+          
+          const project = projects.find(p => p.id === task.projectId);
+          const tasksForProject = tasks.filter(t => t.projectId === task.projectId);
+          const metrics = getProjectMetrics(project, tasksForProject);
+          projectMetricsCache.set(project.id, metrics);
+
+          // 1. Update the progress bar *inside* the modal
+          const modalProgressBarWrapper = taskForm.querySelector('.progress-bar-wrapper');
+          if (modalProgressBarWrapper) {
+            modalProgressBarWrapper.innerHTML = ProgressBar(task.progress || 0, true);
+          }
+
+          // 2. Update the card on the main page
+          const card = document.querySelector(`.open-task-editor-btn[data-project-id="${task.projectId}"]`);
+          if (card) {
+            const cardProgressBar = card.querySelector('.progress-bar-container');
+            if (cardProgressBar) {
+              cardProgressBar.innerHTML = ProgressBar(metrics.progress, false);
+            }
+            const cardStatusBadge = card.querySelector('.status-badge-container');
+            if (cardStatusBadge) {
+              cardStatusBadge.innerHTML = CalculatedStatusBadge(metrics.status);
+            }
+          }
+        } catch (err) {
+          console.error("Error updating task: ", err);
+          // Show error to user? For now, just log it.
+        }
+        return;
+      }
+    };
+
+    const handleAppSubmit = (e) => {
+      e.preventDefault();
+
+      // --- Login Form ---
+      const loginForm = e.target.closest('#login-form');
+      if (loginForm) {
+        const pinInput = document.getElementById('project-pin');
+        const pin = pinInput.value.trim();
+
+        if (!pin) {
+          loginError = 'Please enter a PIN.';
+          render();
+          return;
+        }
+
+        // --- MODIFIED: Checks projects from Firebase state ---
+        const matchingProject = projects.find(p => p.pin && p.pin === pin);
+
+        if (matchingProject) {
+          unlockedProjectIds.add(matchingProject.id);
+          // --- KEPT: Use localStorage for contractor's browser ---
+          localStorage.setItem('pm-unlocked-ids', JSON.stringify([...unlockedProjectIds]));
+          
+          appView = 'dashboard';
+          loginError = null;
+          render();
+        } else {
+          loginError = 'Invalid PIN. Please check and try again.';
+          pinInput.value = '';
+          render();
+        }
+        return;
+      }
+    };
+
+
+    // ==========================================
+    // FIREBASE & INITIALIZATION (NEW)
+    // ==========================================
+    
+    /**
+     * Sets up the real-time listeners for projects and tasks.
+     * This is called *after* authentication is successful.
+     */
+    const setupRealtimeListeners = () => {
+      projectsUnsubscribe();
+      tasksUnsubscribe();
+      
+      // Define collection paths (must be identical to project-manager.html)
+      projectsCollection = `/artifacts/${appId}/users/${userId}/projects`;
+      tasksCollection = `/artifacts/${appId}/users/${userId}/tasks`;
+      
+      // --- Project Listener ---
+      const projectsQuery = query(collection(db, projectsCollection));
+      projectsUnsubscribe = onSnapshot(projectsQuery, (querySnapshot) => {
+        const newProjects = [];
+        querySnapshot.forEach((doc) => {
+          newProjects.push({ id: doc.id, ...doc.data() });
+        });
+        projects = newProjects;
+        console.log('Projects loaded/updated', projects.length);
+        render(); // Re-render with new project data
+      }, (err) => {
+        console.error("Error listening to projects:", err);
+        error = err.message;
+        render();
+      });
+      
+      // --- Task Listener ---
+      const tasksQuery = query(collection(db, tasksCollection));
+      tasksUnsubscribe = onSnapshot(tasksQuery, (querySnapshot) => {
+        const newTasks = [];
+        querySnapshot.forEach((doc) => {
+          newTasks.push({ id: doc.id, ...doc.data() });
+        });
+        tasks = newTasks;
+        console.log('Tasks loaded/updated', tasks.length);
+        render(); // Re-render with new task data
+      }, (err) => {
+        console.error("Error listening to tasks:", err);
+        error = err.message;
+        render();
+      });
+    };
+
+    /**
+     * Initializes the Firebase app and handles authentication.
+     */
+    const initFirebase = () => {
+      return new Promise((resolve, reject) => {
+        try {
+          const firebaseConfig = typeof __firebase_config !== 'undefined' 
+            ? JSON.parse(__firebase_config) 
+            : null;
+          const initialAuthToken = typeof __initial_auth_token !== 'undefined' 
+            ? __initial_auth_token 
+            : null;
+            
+          if (!firebaseConfig) {
+            throw new Error("Firebase config is missing.");
+          }
+
+          app = initializeApp(firebaseConfig);
+          db = getFirestore(app);
+          auth = getAuth(app);
+          setLogLevel('Debug');
+
+          onAuthStateChanged(auth, async (user) => {
+            if (user) {
+              console.log('Firebase Auth state changed. User is signed in:', user.uid);
+              userId = user.uid;
+              appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+              
+              setupRealtimeListeners();
+              resolve(user);
+              
+            } else {
+              console.log('Firebase Auth state changed. User is signed out. Attempting to sign in...');
+              try {
+                if (initialAuthToken) {
+                  console.log("Signing in with custom token...");
+                  await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                  console.log("Signing in anonymously...");
+                  await signInAnonymously(auth);
+                }
+              } catch (authError) {
+                console.error("Error during sign-in:", authError);
+                reject(authError);
+              }
+            }
+          });
+
+        } catch (e) {
+          console.error("Error initializing Firebase:", e);
+          reject(e);
+        }
+      });
+    };
+    
+    // ==========================================
+    // INITIALIZATION (MODIFIED)
+    // ==========================================
+
+    const init = async () => {
+      appRoot = document.getElementById('app-root');
+      if (!appRoot) {
+        document.body.innerHTML = ErrorDisplay('App root not found.');
+        return;
+      }
+      
+      // Show initial loader
+      appRoot.innerHTML = LoadingSpinner();
+      
+      // Attach delegated event listeners
+      appRoot.onclick = handleAppClick;
+      appRoot.onchange = handleAppChange;
+      appRoot.onsubmit = handleAppSubmit;
+      
+      // --- KEPT: Check local storage for auth ---
+      // This is for the "remember me" feature, not data
+      try {
+        const storedUnlocked = localStorage.getItem('pm-unlocked-ids');
+        if (storedUnlocked) {
+          unlockedProjectIds = new Set(JSON.parse(storedUnlocked));
+          if (unlockedProjectIds.size > 0) {
+            appView = 'dashboard'; // Go straight to dashboard if already unlocked
+          }
+        }
+      } catch (e) {
+        console.warn("Could not load unlocked IDs from localStorage", e);
+        localStorage.removeItem('pm-unlocked-ids');
+      }
+      
+      // --- NEW: Firebase Init ---
+      try {
+        await initFirebase();
+        console.log('Firebase initialized and user signed in.');
+        // `render()` will be called by `onSnapshot`
+      } catch (e) {
+        console.error("Error initializing app:", e);
+        error = e.message;
+        render(); // Render the error state
+      }
+    };
+    
+    // --- App Entry Point ---
+    document.addEventListener('DOMContentLoaded', init);
+
+  </script>
+</body>
+</html>
